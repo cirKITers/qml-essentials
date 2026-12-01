@@ -1308,6 +1308,7 @@ class FCC:
             1.0,
             fourier_fingerprint,
         )
+
     @classmethod
     def calculate_fcc(
         cls,
