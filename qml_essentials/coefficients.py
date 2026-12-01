@@ -1721,14 +1721,10 @@ class FCC:
         # mask of finite entries
         mask = jnp.isfinite(mat)  # shape (N, K), dtype=bool
 
-        # precompute ranks column-wise ignoring NaNs
-        ranks = np.full((N, K), np.nan)
-        for j in range(K):
-            valid = mask[:, j]
-            if valid.any():
-                ranks[valid, j] = rankdata(mat[valid, j], method="average")
-
-        ranks = jnp.asarray(ranks)
+        # rank column-wise ignoring NaNs: invalid entries are ranked last as
+        # +inf, which leaves the ranks of the valid entries unchanged
+        ranks = rankdata(jnp.where(mask, mat, jnp.inf), method="average", axis=0)
+        ranks = jnp.where(mask, ranks, jnp.nan)
 
         # Vectorised Pearson on the ranks
         # Replace NaN ranks with 0; use mask to track validity.
@@ -1933,7 +1929,7 @@ class Datasets:
         return jnp.stack(
             jnp.meshgrid(
                 *[
-                    jnp.arange(0, 2 * mts * jnp.pi, 2 * jnp.pi / (mfs * d))
+                    jnp.arange(mts * mfs * d) * (2 * jnp.pi / (mfs * d))
                     for d in model.degree
                 ],
                 indexing="ij",
