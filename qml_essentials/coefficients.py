@@ -6,8 +6,9 @@ import itertools
 from collections import defaultdict
 import jax.numpy as jnp
 from jax import random
+from jax.core import Tracer
 import numpy as np
-from scipy.stats import rankdata
+from jax.scipy.stats import rankdata
 from functools import reduce, lru_cache
 from typing import List, Tuple, Optional, Any, Dict, Union
 
