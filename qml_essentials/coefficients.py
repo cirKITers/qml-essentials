@@ -1473,6 +1473,23 @@ class FCC:
             # Do not leave a tracer on the model once jax.jit returns
             model.params = previous_params
 
+        # Drop frequencies whose coefficients are capped to zero in every
+        # sample, so they do not enter the correlation. Under jax.jit the
+        # shape must stay fixed, so they are set to NaN instead, which the
+        # correlation treats as missing. Well-defined only for a single
+        # (1-D) frequency axis.
+        if kwargs.get("numerical_cap", -1) > 0 and model.n_input_feat == 1:
+            sample_axes = tuple(range(1, coeffs.ndim))
+            surviving = jnp.any(coeffs != 0, axis=sample_axes)
+            if isinstance(coeffs, Tracer):
+                surviving = jnp.expand_dims(surviving, sample_axes)
+                coeffs = jnp.where(surviving, coeffs, jnp.nan)
+            else:
+                surviving = np.asarray(surviving)
+                coeffs, freqs = coeffs[surviving], freqs[surviving]
+
+        return params, coeffs, freqs
+
     @classmethod
     def _correlate(cls, mat: jnp.ndarray, method: str = "pearson") -> jnp.ndarray:
         """
