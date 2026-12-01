@@ -86,7 +86,10 @@ class Coefficients:
 
         coeffs, freqs = cls._fourier_transform(model, mfs=mfs, mts=mts, **kwargs)
 
-        if not jnp.isclose(jnp.sum(coeffs).imag, 0.0, atol=1.0e-6):
+        # The check needs concrete values and is skipped under jax.jit
+        if not isinstance(coeffs, Tracer) and not jnp.isclose(
+            jnp.sum(coeffs).imag, 0.0, atol=1.0e-6
+        ):
             raise ValueError(
                 f"Spectrum is not real. Imaginary part of coefficients is:\
                 {jnp.sum(coeffs).imag}"
@@ -98,7 +101,7 @@ class Coefficients:
             for ax in range(model.n_input_feat):
                 if coeffs.shape[ax] % 2 == 0:
                     nyquist = coeffs.shape[ax] // 2
-                    coeffs = np.delete(coeffs, nyquist, axis=ax)
+                    coeffs = jnp.delete(coeffs, nyquist, axis=ax)
                     freqs[ax] = np.delete(freqs[ax], nyquist)
 
         if shift:
