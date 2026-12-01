@@ -146,11 +146,9 @@ class Coefficients:
             [mfs_axis[i] * model.degree[i] for i in range(model.n_input_feat)]
         )
 
-        start, stop, step = 0, 2 * mts * jnp.pi, 2 * jnp.pi / n_freqs
-        # Stretch according to the number of frequencies
-        inputs: List = [
-            jnp.arange(start, stop, step[i]) for i in range(model.n_input_feat)
-        ]
+        # Stretch according to the number of frequencies. The integer sample
+        # count avoids the extra sample a float-step arange can produce.
+        inputs: List = [jnp.arange(mts * n) * (2 * jnp.pi / n) for n in n_freqs]
 
         # Grid in ij/C order: meshgrid(indexing="ij") stacked on the last axis
         # and flattened row-major, so the first input feature is the slowest
