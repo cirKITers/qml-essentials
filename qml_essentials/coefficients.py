@@ -1454,6 +1454,7 @@ class FCC:
         Returns:
             Tuple[jnp.ndarray, jnp.ndarray]: Parameters and Coefficients of size NxK
         """
+        previous_params = model.params
         if n_samples > 0:
             if scale:
                 total_samples = 2**model.n_qubits * n_samples * model.n_input_feat
