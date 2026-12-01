@@ -1190,7 +1190,8 @@ class FCC:
             rows align with those frequencies; otherwise the frequencies as
             given by `Coefficients.get_spectrum` (a 1-D vector for one input
             feature, a list of per-axis vectors otherwise) and the full
-            coefficient array are returned.
+            coefficient array are returned. Under `jax.jit`, all-NaN rows
+            and columns are kept, so the shape does not depend on the values.
         """
         _, coeffs, freqs = cls._calculate_coefficients(
             model, n_samples, random_key, scale, **kwargs
@@ -1210,9 +1211,7 @@ class FCC:
             fourier_fingerprint = cls._correlate(coeffs_sub.transpose(), method=method)
 
             if nan_to_one:
-                fourier_fingerprint = jnp.where(
-                    jnp.isnan(fourier_fingerprint), 1.0, fourier_fingerprint
-                )
+                fourier_fingerprint = cls._nan_to_one(fourier_fingerprint, coeffs_sub)
 
             M = fourier_fingerprint.shape[0]
             lower_tri_mask = jnp.tri(M, k=-1, dtype=bool)
@@ -1220,8 +1219,13 @@ class FCC:
                 lower_tri_mask, fourier_fingerprint, jnp.nan
             )
 
-            row_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=1)
-            col_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=0)
+            if isinstance(fourier_fingerprint, Tracer):
+                # Dropping all-NaN rows/cols needs concrete values; under
+                # jax.jit the NaN-padded fingerprint is kept.
+                row_mask = col_mask = np.ones(M, dtype=bool)
+            else:
+                row_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=1)
+                col_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=0)
             fourier_fingerprint = fourier_fingerprint[row_mask][:, col_mask]
 
             return (
@@ -1237,8 +1241,9 @@ class FCC:
         )
 
         if nan_to_one:
-            # set nan to 1
-            fourier_fingerprint[jnp.isnan(fourier_fingerprint)] = 1.0
+            fourier_fingerprint = cls._nan_to_one(
+                fourier_fingerprint, coeffs.reshape(-1, coeffs.shape[-1])
+            )
 
         # perform weighting if requested
         fourier_fingerprint = (
@@ -1264,8 +1269,13 @@ class FCC:
                 lower_tri_mask, fourier_fingerprint, jnp.nan
             )
 
-            row_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=1)
-            col_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=0)
+            if isinstance(fourier_fingerprint, Tracer):
+                # Dropping all-NaN rows/cols needs concrete values; under
+                # jax.jit the NaN-padded fingerprint is kept.
+                row_mask = col_mask = np.ones(M, dtype=bool)
+            else:
+                row_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=1)
+                col_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=0)
 
             fourier_fingerprint = fourier_fingerprint[row_mask][:, col_mask]
 
@@ -1277,6 +1287,26 @@ class FCC:
 
         return fourier_fingerprint, freqs, coeffs
 
+    @staticmethod
+    def _nan_to_one(
+        fourier_fingerprint: jnp.ndarray, coeffs_flat: jnp.ndarray
+    ) -> jnp.ndarray:
+        """
+        Set undefined correlations to one. Frequencies without any defined
+        coefficient (pruned by `numerical_cap` under jax.jit) stay NaN, as
+        they are dropped from the fingerprint otherwise.
+
+        Args:
+            fourier_fingerprint (jnp.ndarray): Correlation matrix
+            coeffs_flat (jnp.ndarray): Coefficients of the matrix rows, with
+                the sample axis last
+        """
+        pruned = jnp.all(jnp.isnan(coeffs_flat), axis=-1)
+        return jnp.where(
+            jnp.isnan(fourier_fingerprint) & ~pruned[:, None] & ~pruned[None, :],
+            1.0,
+            fourier_fingerprint,
+        )
     @classmethod
     def calculate_fcc(
         cls,
