@@ -1112,8 +1112,8 @@ class FCC:
             _, coeffs, freqs = cls._calculate_coefficients(
                 model, n_samples, random_key, scale, **kwargs
             )
-            pos_idx = cls._calculate_mask(freqs)
             coeffs_flat = coeffs.reshape(-1, coeffs.shape[-1])
+            pos_idx = cls._drop_pruned(cls._calculate_mask(freqs), coeffs_flat)
             coeffs_sub = coeffs_flat[pos_idx]
 
             fp = cls._correlate(coeffs_sub.transpose(), method=method)
@@ -1193,26 +1193,37 @@ class FCC:
             feature, a list of per-axis vectors otherwise) and the full
             coefficient array are returned. Under `jax.jit`, all-NaN rows
             and columns are kept, so the shape does not depend on the values.
+            Frequencies pruned by `numerical_cap` are dropped; where the
+            shape cannot change (several input features without
+            `trim_redundant`, or under `jax.jit`), their coefficients are NaN
+            instead.
         """
         _, coeffs, freqs = cls._calculate_coefficients(
             model, n_samples, random_key, scale, **kwargs
         )
 
-        # Memory-efficient fast path
-        if trim_redundant and not weight:
-            pos_idx = cls._calculate_mask(freqs)
-            pos_freqs = cls._flat_frequencies(freqs)[pos_idx]
+        # Flatten all frequency axes; the last axis is the sample axis.
+        # `_calculate_mask` returns flat indices in C order, matching this
+        # reshape.
+        coeffs_flat = coeffs.reshape(-1, coeffs.shape[-1])
 
-            # Flatten all frequency axes; the last axis is the sample
-            # axis. `_calculate_mask` returns flat indices in C order,
-            # matching this reshape.
-            coeffs_flat = coeffs.reshape(-1, coeffs.shape[-1])
+        # Memory-efficient path: only the non-negative frequencies are
+        # correlated, so no correlation is computed and then discarded
+        if trim_redundant:
+            pos_idx = cls._drop_pruned(cls._calculate_mask(freqs), coeffs_flat)
+            pos_freqs = cls._flat_frequencies(freqs)[pos_idx]
             coeffs_sub = coeffs_flat[pos_idx]
 
             fourier_fingerprint = cls._correlate(coeffs_sub.transpose(), method=method)
 
             if nan_to_one:
                 fourier_fingerprint = cls._nan_to_one(fourier_fingerprint, coeffs_sub)
+
+            # perform weighting if requested
+            if weight:
+                fourier_fingerprint = cls._weighting_mean(
+                    fourier_fingerprint, coeffs_sub
+                )
 
             M = fourier_fingerprint.shape[0]
             lower_tri_mask = jnp.tri(M, k=-1, dtype=bool)
@@ -1235,16 +1246,10 @@ class FCC:
                 (coeffs_sub[row_mask], coeffs_sub[col_mask]),
             )
 
-        # Flatten in C order, like the fast path, so `_calculate_mask` indices
-        # address the matching rows/cols.
-        fourier_fingerprint = cls._correlate(
-            coeffs.reshape(-1, coeffs.shape[-1]).transpose(), method=method
-        )
+        fourier_fingerprint = cls._correlate(coeffs_flat.transpose(), method=method)
 
         if nan_to_one:
-            fourier_fingerprint = cls._nan_to_one(
-                fourier_fingerprint, coeffs.reshape(-1, coeffs.shape[-1])
-            )
+            fourier_fingerprint = cls._nan_to_one(fourier_fingerprint, coeffs_flat)
 
         # perform weighting if requested
         fourier_fingerprint = (
@@ -1253,40 +1258,27 @@ class FCC:
             else fourier_fingerprint
         )
 
-        if trim_redundant:
-            pos_idx = cls._calculate_mask(freqs)
-            pos_freqs = cls._flat_frequencies(freqs)[pos_idx]
-            coeffs_sub = coeffs.reshape(-1, coeffs.shape[-1])[pos_idx]
-
-            # restrict to the positive-frequency sub-block (M x M with
-            # M = number of non-negative flat-frequencies) instead of
-            # building a full N x N mask. This avoids the O(N^2) float
-            fourier_fingerprint = fourier_fingerprint[pos_idx][:, pos_idx]
-
-            # keep only the strict lower triangle; the rest -> nan
-            M = fourier_fingerprint.shape[0]
-            lower_tri_mask = jnp.tri(M, k=-1, dtype=bool)
-            fourier_fingerprint = jnp.where(
-                lower_tri_mask, fourier_fingerprint, jnp.nan
-            )
-
-            if isinstance(fourier_fingerprint, Tracer):
-                # Dropping all-NaN rows/cols needs concrete values; under
-                # jax.jit the NaN-padded fingerprint is kept.
-                row_mask = col_mask = np.ones(M, dtype=bool)
-            else:
-                row_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=1)
-                col_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=0)
-
-            fourier_fingerprint = fourier_fingerprint[row_mask][:, col_mask]
-
-            return (
-                fourier_fingerprint,
-                (pos_freqs[row_mask], pos_freqs[col_mask]),
-                (coeffs_sub[row_mask], coeffs_sub[col_mask]),
-            )
-
         return fourier_fingerprint, freqs, coeffs
+
+    @staticmethod
+    def _drop_pruned(idx: np.ndarray, coeffs_flat: jnp.ndarray) -> np.ndarray:
+        """
+        Drop the flat indices of frequencies pruned by `numerical_cap` (NaN
+        in every sample), so they do not enter the correlation. Under jax.jit
+        they are kept, as the shape must not depend on the values.
+
+        Args:
+            idx (np.ndarray): Flat frequency indices
+            coeffs_flat (jnp.ndarray): Coefficients of all flat frequencies,
+                with the sample axis last
+
+        Returns:
+            np.ndarray: The indices of the frequencies that were not pruned
+        """
+        if isinstance(coeffs_flat, Tracer):
+            return idx
+        pruned = jnp.all(jnp.isnan(coeffs_flat[idx]), axis=-1)
+        return idx[~np.asarray(pruned)]
 
     @staticmethod
     def _nan_to_one(
@@ -1294,8 +1286,8 @@ class FCC:
     ) -> jnp.ndarray:
         """
         Set undefined correlations to one. Frequencies without any defined
-        coefficient (pruned by `numerical_cap` under jax.jit) stay NaN, as
-        they are dropped from the fingerprint otherwise.
+        coefficient (pruned by `numerical_cap` where they cannot be dropped)
+        stay NaN, as they are dropped from the fingerprint otherwise.
 
         Args:
             fourier_fingerprint (jnp.ndarray): Correlation matrix
@@ -1476,20 +1468,21 @@ class FCC:
             # Do not leave a tracer on the model once jax.jit returns
             model.params = previous_params
 
-        # Drop frequencies whose coefficients are capped to zero in every
-        # sample, so they do not enter the correlation. Under jax.jit the
-        # shape must stay fixed, so they are set to NaN instead, which the
-        # correlation treats as missing. Well-defined only for a single
-        # (1-D) frequency axis.
-        if kwargs.get("numerical_cap", -1) > 0 and model.n_input_feat == 1:
-            sample_axes = tuple(range(1, coeffs.ndim))
+        # Prune frequencies whose coefficients are capped to zero in every
+        # sample, so they do not enter the correlation. A single frequency
+        # axis drops them. A grid of several input features cannot drop
+        # single points, and under jax.jit the shape must stay fixed, so they
+        # are set to NaN instead, which the correlation treats as missing;
+        # `_drop_pruned` removes them where the output allows.
+        if kwargs.get("numerical_cap", -1) > 0:
+            sample_axes = tuple(range(model.n_input_feat, coeffs.ndim))
             surviving = jnp.any(coeffs != 0, axis=sample_axes)
-            if isinstance(coeffs, Tracer):
-                surviving = jnp.expand_dims(surviving, sample_axes)
-                coeffs = jnp.where(surviving, coeffs, jnp.nan)
-            else:
+            if model.n_input_feat == 1 and not isinstance(coeffs, Tracer):
                 surviving = np.asarray(surviving)
                 coeffs, freqs = coeffs[surviving], freqs[surviving]
+            else:
+                surviving = jnp.expand_dims(surviving, sample_axes)
+                coeffs = jnp.where(surviving, coeffs, jnp.nan)
 
         return params, coeffs, freqs
 
