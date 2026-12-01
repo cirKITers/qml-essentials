@@ -53,8 +53,7 @@ class Coefficients:
                 Default is False.
             numerical_cap (Optional[float]): Numerical cap for the coefficients.
                 If positive, coefficients with magnitude below the cap are
-                zeroed and, for a single input feature, frequencies that
-                vanish entirely are removed from both `coeffs` and `freqs`.
+                zeroed. The frequency grid is left intact.
             kwargs (Any): Additional keyword arguments for the model function.
 
         Returns:
@@ -79,6 +78,8 @@ class Coefficients:
             ``indexing="ij"``, flattened row-major, first input feature
             slowest). `trim` removes the Nyquist entry of each even-length axis
             at that axis's own position.
+
+            Under `jax.jit`, the check for a real spectrum is skipped.
         """
         kwargs.setdefault("force_mean", True)
         kwargs.setdefault("execution_type", "expval")
@@ -113,18 +114,6 @@ class Coefficients:
                 jnp.zeros_like(coeffs),
                 coeffs,
             )
-
-            # Drop frequencies whose coefficients vanish entirely after
-            # capping, so the returned spectrum reflects only the surviving
-            # frequencies. Well-defined only for a single (1-D) frequency
-            # axis; for multi-dim input the rectangular grid is left intact.
-            if model.n_input_feat == 1:
-                if coeffs.ndim == 1:
-                    surviving = coeffs != 0
-                else:
-                    surviving = jnp.any(coeffs != 0, axis=tuple(range(1, coeffs.ndim)))
-                coeffs = coeffs[surviving]
-                freqs = [freqs[0][surviving]]
 
         if len(freqs) == 1:
             freqs = freqs[0]
