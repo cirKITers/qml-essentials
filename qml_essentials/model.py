@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import jax
 from jax import random
+from jax.core import Tracer
 
 import jaqsi as js
 from jaqsi import operations as op
@@ -1531,7 +1532,7 @@ class Model:
             # once the transform returns, and a subsequent read of
             # ``self.params`` would feed a leaked tracer into the next
             # call (raising ``UnexpectedTracerError``).
-            if stash and not isinstance(params, jax.core.Tracer):
+            if stash and not isinstance(params, Tracer):
                 self.params = params
             elif stash:
                 log.debug(
@@ -1572,7 +1573,7 @@ class Model:
                 pulse_params = jnp.expand_dims(pulse_params, axis=0)
             # See note in _params_validation: never stash JAX tracers on
             # ``self``.
-            if stash and not isinstance(pulse_params, jax.core.Tracer):
+            if stash and not isinstance(pulse_params, Tracer):
                 self.pulse_params = pulse_params
             elif stash:
                 log.debug(
@@ -1617,7 +1618,7 @@ class Model:
                 )
             # See note in _params_validation: never stash JAX tracers on
             # ``self``.
-            if stash and not isinstance(enc_pulse_params, jax.core.Tracer):
+            if stash and not isinstance(enc_pulse_params, Tracer):
                 self.enc_pulse_params = enc_pulse_params
 
         return enc_pulse_params
@@ -1729,7 +1730,7 @@ class Model:
         else:
             # See note in _params_validation: never stash JAX tracers on
             # ``self``.
-            if stash and not isinstance(enc_params, jax.core.Tracer):
+            if stash and not isinstance(enc_params, Tracer):
                 if self.trainable_frequencies:
                     self.enc_params = enc_params
                 else:
@@ -1976,9 +1977,7 @@ class Model:
         Returns:
             bool: True if the call runs inside a JAX transform.
         """
-        return any(
-            isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(args)
-        )
+        return any(isinstance(x, Tracer) for x in jax.tree_util.tree_leaves(args))
 
     @staticmethod
     def _observable_id(obs: op.Operation) -> Any:
@@ -2399,7 +2398,7 @@ class Model:
             # therefore reuses the same key on every execution - pass
             # ``random_key`` explicitly if that matters.
             new_key, sub_key = safe_random_split(self.random_key)
-            if not isinstance(new_key, jax.core.Tracer):
+            if not isinstance(new_key, Tracer):
                 self.random_key = new_key
 
         return self._execute_forward(
