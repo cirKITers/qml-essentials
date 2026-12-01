@@ -6,8 +6,9 @@ import itertools
 from collections import defaultdict
 import jax.numpy as jnp
 from jax import random
+from jax.core import Tracer
 import numpy as np
-from scipy.stats import rankdata
+from jax.scipy.stats import rankdata
 from functools import reduce, lru_cache
 from typing import List, Tuple, Optional, Any, Dict, Union
 
@@ -53,8 +54,7 @@ class Coefficients:
                 Default is False.
             numerical_cap (Optional[float]): Numerical cap for the coefficients.
                 If positive, coefficients with magnitude below the cap are
-                zeroed and, for a single input feature, frequencies that
-                vanish entirely are removed from both `coeffs` and `freqs`.
+                zeroed. The frequency grid is left intact.
             kwargs (Any): Additional keyword arguments for the model function.
 
         Returns:
@@ -79,13 +79,18 @@ class Coefficients:
             ``indexing="ij"``, flattened row-major, first input feature
             slowest). `trim` removes the Nyquist entry of each even-length axis
             at that axis's own position.
+
+            Under `jax.jit`, the check for a real spectrum is skipped.
         """
         kwargs.setdefault("force_mean", True)
         kwargs.setdefault("execution_type", "expval")
 
         coeffs, freqs = cls._fourier_transform(model, mfs=mfs, mts=mts, **kwargs)
 
-        if not jnp.isclose(jnp.sum(coeffs).imag, 0.0, atol=1.0e-6):
+        # The check needs concrete values and is skipped under jax.jit
+        if not isinstance(coeffs, Tracer) and not jnp.isclose(
+            jnp.sum(coeffs).imag, 0.0, atol=1.0e-6
+        ):
             raise ValueError(
                 f"Spectrum is not real. Imaginary part of coefficients is:\
                 {jnp.sum(coeffs).imag}"
@@ -97,7 +102,7 @@ class Coefficients:
             for ax in range(model.n_input_feat):
                 if coeffs.shape[ax] % 2 == 0:
                     nyquist = coeffs.shape[ax] // 2
-                    coeffs = np.delete(coeffs, nyquist, axis=ax)
+                    coeffs = jnp.delete(coeffs, nyquist, axis=ax)
                     freqs[ax] = np.delete(freqs[ax], nyquist)
 
         if shift:
@@ -113,18 +118,6 @@ class Coefficients:
                 jnp.zeros_like(coeffs),
                 coeffs,
             )
-
-            # Drop frequencies whose coefficients vanish entirely after
-            # capping, so the returned spectrum reflects only the surviving
-            # frequencies. Well-defined only for a single (1-D) frequency
-            # axis; for multi-dim input the rectangular grid is left intact.
-            if model.n_input_feat == 1:
-                if coeffs.ndim == 1:
-                    surviving = coeffs != 0
-                else:
-                    surviving = jnp.any(coeffs != 0, axis=tuple(range(1, coeffs.ndim)))
-                coeffs = coeffs[surviving]
-                freqs = [freqs[0][surviving]]
 
         if len(freqs) == 1:
             freqs = freqs[0]
@@ -149,16 +142,14 @@ class Coefficients:
             )
 
         # Create a frequency vector with as many frequencies as model degrees,
-        # oversampled by mfs
-        n_freqs: jnp.ndarray = jnp.array(
+        # oversampled by mfs. NumPy keeps the grid size static under jax.jit.
+        n_freqs: np.ndarray = np.array(
             [mfs_axis[i] * model.degree[i] for i in range(model.n_input_feat)]
         )
 
-        start, stop, step = 0, 2 * mts * jnp.pi, 2 * jnp.pi / n_freqs
-        # Stretch according to the number of frequencies
-        inputs: List = [
-            jnp.arange(start, stop, step[i]) for i in range(model.n_input_feat)
-        ]
+        # Stretch according to the number of frequencies. The integer sample
+        # count avoids the extra sample a float-step arange can produce.
+        inputs: List = [jnp.arange(mts * n) * (2 * jnp.pi / n) for n in n_freqs]
 
         # Grid in ij/C order: meshgrid(indexing="ij") stacked on the last axis
         # and flattened row-major, so the first input feature is the slowest
@@ -185,7 +176,7 @@ class Coefficients:
         coeffs = jnp.fft.fftn(outputs, axes=list(range(model.n_input_feat)))
 
         freqs = [
-            jnp.fft.fftfreq(int(mts * n_freqs[i]), 1 / n_freqs[i])
+            np.fft.fftfreq(int(mts * n_freqs[i]), 1 / n_freqs[i])
             for i in range(model.n_input_feat)
         ]
 
@@ -1121,8 +1112,8 @@ class FCC:
             _, coeffs, freqs = cls._calculate_coefficients(
                 model, n_samples, random_key, scale, **kwargs
             )
-            pos_idx = cls._calculate_mask(freqs)
             coeffs_flat = coeffs.reshape(-1, coeffs.shape[-1])
+            pos_idx = cls._drop_pruned(cls._calculate_mask(freqs), coeffs_flat)
             coeffs_sub = coeffs_flat[pos_idx]
 
             fp = cls._correlate(coeffs_sub.transpose(), method=method)
@@ -1200,28 +1191,38 @@ class FCC:
             rows align with those frequencies; otherwise the frequencies as
             given by `Coefficients.get_spectrum` (a 1-D vector for one input
             feature, a list of per-axis vectors otherwise) and the full
-            coefficient array are returned.
+            coefficient array are returned. Under `jax.jit`, all-NaN rows
+            and columns are kept, so the shape does not depend on the values.
+            Frequencies pruned by `numerical_cap` are dropped; where the
+            shape cannot change (several input features without
+            `trim_redundant`, or under `jax.jit`), their coefficients are NaN
+            instead.
         """
         _, coeffs, freqs = cls._calculate_coefficients(
             model, n_samples, random_key, scale, **kwargs
         )
 
-        # Memory-efficient fast path
-        if trim_redundant and not weight:
-            pos_idx = cls._calculate_mask(freqs)
-            pos_freqs = cls._flat_frequencies(freqs)[pos_idx]
+        # Flatten all frequency axes; the last axis is the sample axis.
+        # `_calculate_mask` returns flat indices in C order, matching this
+        # reshape.
+        coeffs_flat = coeffs.reshape(-1, coeffs.shape[-1])
 
-            # Flatten all frequency axes; the last axis is the sample
-            # axis. `_calculate_mask` returns flat indices in C order,
-            # matching this reshape.
-            coeffs_flat = coeffs.reshape(-1, coeffs.shape[-1])
+        # Memory-efficient path: only the non-negative frequencies are
+        # correlated, so no correlation is computed and then discarded
+        if trim_redundant:
+            pos_idx = cls._drop_pruned(cls._calculate_mask(freqs), coeffs_flat)
+            pos_freqs = cls._flat_frequencies(freqs)[pos_idx]
             coeffs_sub = coeffs_flat[pos_idx]
 
             fourier_fingerprint = cls._correlate(coeffs_sub.transpose(), method=method)
 
             if nan_to_one:
-                fourier_fingerprint = jnp.where(
-                    jnp.isnan(fourier_fingerprint), 1.0, fourier_fingerprint
+                fourier_fingerprint = cls._nan_to_one(fourier_fingerprint, coeffs_sub)
+
+            # perform weighting if requested
+            if weight:
+                fourier_fingerprint = cls._weighting_mean(
+                    fourier_fingerprint, coeffs_sub
                 )
 
             M = fourier_fingerprint.shape[0]
@@ -1230,8 +1231,13 @@ class FCC:
                 lower_tri_mask, fourier_fingerprint, jnp.nan
             )
 
-            row_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=1)
-            col_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=0)
+            if isinstance(fourier_fingerprint, Tracer):
+                # Dropping all-NaN rows/cols needs concrete values; under
+                # jax.jit the NaN-padded fingerprint is kept.
+                row_mask = col_mask = np.ones(M, dtype=bool)
+            else:
+                row_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=1)
+                col_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=0)
             fourier_fingerprint = fourier_fingerprint[row_mask][:, col_mask]
 
             return (
@@ -1240,15 +1246,10 @@ class FCC:
                 (coeffs_sub[row_mask], coeffs_sub[col_mask]),
             )
 
-        # Flatten in C order, like the fast path, so `_calculate_mask` indices
-        # address the matching rows/cols.
-        fourier_fingerprint = cls._correlate(
-            coeffs.reshape(-1, coeffs.shape[-1]).transpose(), method=method
-        )
+        fourier_fingerprint = cls._correlate(coeffs_flat.transpose(), method=method)
 
         if nan_to_one:
-            # set nan to 1
-            fourier_fingerprint[jnp.isnan(fourier_fingerprint)] = 1.0
+            fourier_fingerprint = cls._nan_to_one(fourier_fingerprint, coeffs_flat)
 
         # perform weighting if requested
         fourier_fingerprint = (
@@ -1257,35 +1258,48 @@ class FCC:
             else fourier_fingerprint
         )
 
-        if trim_redundant:
-            pos_idx = cls._calculate_mask(freqs)
-            pos_freqs = cls._flat_frequencies(freqs)[pos_idx]
-            coeffs_sub = coeffs.reshape(-1, coeffs.shape[-1])[pos_idx]
-
-            # restrict to the positive-frequency sub-block (M x M with
-            # M = number of non-negative flat-frequencies) instead of
-            # building a full N x N mask. This avoids the O(N^2) float
-            fourier_fingerprint = fourier_fingerprint[pos_idx][:, pos_idx]
-
-            # keep only the strict lower triangle; the rest -> nan
-            M = fourier_fingerprint.shape[0]
-            lower_tri_mask = jnp.tri(M, k=-1, dtype=bool)
-            fourier_fingerprint = jnp.where(
-                lower_tri_mask, fourier_fingerprint, jnp.nan
-            )
-
-            row_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=1)
-            col_mask = jnp.any(jnp.isfinite(fourier_fingerprint), axis=0)
-
-            fourier_fingerprint = fourier_fingerprint[row_mask][:, col_mask]
-
-            return (
-                fourier_fingerprint,
-                (pos_freqs[row_mask], pos_freqs[col_mask]),
-                (coeffs_sub[row_mask], coeffs_sub[col_mask]),
-            )
-
         return fourier_fingerprint, freqs, coeffs
+
+    @staticmethod
+    def _drop_pruned(idx: np.ndarray, coeffs_flat: jnp.ndarray) -> np.ndarray:
+        """
+        Drop the flat indices of frequencies pruned by `numerical_cap` (NaN
+        in every sample), so they do not enter the correlation. Under jax.jit
+        they are kept, as the shape must not depend on the values.
+
+        Args:
+            idx (np.ndarray): Flat frequency indices
+            coeffs_flat (jnp.ndarray): Coefficients of all flat frequencies,
+                with the sample axis last
+
+        Returns:
+            np.ndarray: The indices of the frequencies that were not pruned
+        """
+        if isinstance(coeffs_flat, Tracer):
+            return idx
+        pruned = jnp.all(jnp.isnan(coeffs_flat[idx]), axis=-1)
+        return idx[~np.asarray(pruned)]
+
+    @staticmethod
+    def _nan_to_one(
+        fourier_fingerprint: jnp.ndarray, coeffs_flat: jnp.ndarray
+    ) -> jnp.ndarray:
+        """
+        Set undefined correlations to one. Frequencies without any defined
+        coefficient (pruned by `numerical_cap` where they cannot be dropped)
+        stay NaN, as they are dropped from the fingerprint otherwise.
+
+        Args:
+            fourier_fingerprint (jnp.ndarray): Correlation matrix
+            coeffs_flat (jnp.ndarray): Coefficients of the matrix rows, with
+                the sample axis last
+        """
+        pruned = jnp.all(jnp.isnan(coeffs_flat), axis=-1)
+        return jnp.where(
+            jnp.isnan(fourier_fingerprint) & ~pruned[:, None] & ~pruned[None, :],
+            1.0,
+            fourier_fingerprint,
+        )
 
     @classmethod
     def calculate_fcc(
@@ -1308,10 +1322,10 @@ class FCC:
     @staticmethod
     def _per_axis_frequencies(
         freqs: Union[jnp.ndarray, List[jnp.ndarray]],
-    ) -> List[jnp.ndarray]:
+    ) -> List[np.ndarray]:
         """
         Normalize a frequency container into a list of per-axis frequency
-        vectors.
+        vectors. NumPy keeps these static labels static under jax.jit.
 
         Accepts a ragged list/tuple of per-axis vectors (the generic
         multi-feature case, where axis lengths differ), a 1-D vector
@@ -1323,14 +1337,14 @@ class FCC:
                 container as described above.
 
         Returns:
-            List[jnp.ndarray]: One frequency vector per input feature.
+            List[np.ndarray]: One frequency vector per input feature.
         """
         if isinstance(freqs, (list, tuple)) and np.ndim(freqs[0]) > 0:
-            # Ragged per-axis frequency vectors: a global jnp.asarray fails
+            # Ragged per-axis frequency vectors: a global np.asarray fails
             # on unequal axis lengths, so consume the per-axis list directly.
             # A plain list of scalars is a single axis and falls through.
-            return [jnp.asarray(f) for f in freqs]
-        fa = jnp.asarray(freqs)
+            return [np.asarray(f) for f in freqs]
+        fa = np.asarray(freqs)
         if fa.ndim == 1:
             return [fa]
         return [fa[i] for i in range(fa.shape[0])]
@@ -1338,7 +1352,7 @@ class FCC:
     @classmethod
     def _calculate_mask(
         cls, freqs: Union[jnp.ndarray, List[jnp.ndarray]]
-    ) -> jnp.ndarray:
+    ) -> np.ndarray:
         """
         Determine the flat indices of the Fourier correlation matrix
         that lie on a non-negative-frequency row/column. Together with
@@ -1362,7 +1376,7 @@ class FCC:
                 the per-axis frequency vectors (multi-dim input).
 
         Returns:
-            jnp.ndarray: 1-D int array of flat indices selecting the
+            np.ndarray: 1-D int array of flat indices selecting the
                 non-negative-frequency rows/cols of the fingerprint.
         """
         axes = cls._per_axis_frequencies(freqs)
@@ -1374,16 +1388,16 @@ class FCC:
             # combine them via meshgrid (no float `jnp.outer`!), then
             # flatten row-major to match the C-order flattening used by
             # the coefficient/correlation pipeline.
-            grids = jnp.meshgrid(*[axis >= 0 for axis in axes], indexing="ij")
-            nd_pos = reduce(jnp.logical_and, grids)
+            grids = np.meshgrid(*[axis >= 0 for axis in axes], indexing="ij")
+            nd_pos = reduce(np.logical_and, grids)
             pos_flat = nd_pos.flatten()
 
-        return jnp.where(pos_flat)[0]
+        return np.where(pos_flat)[0]
 
     @classmethod
     def _flat_frequencies(
         cls, freqs: Union[jnp.ndarray, List[jnp.ndarray]]
-    ) -> jnp.ndarray:
+    ) -> np.ndarray:
         """
         Build the per-coefficient flat frequency labels in the same
         C-order used to flatten the coefficient/correlation pipeline, so
@@ -1396,7 +1410,7 @@ class FCC:
                 (multi-dim input).
 
         Returns:
-            jnp.ndarray: 1-D frequency vector (single input feature) or a
+            np.ndarray: 1-D frequency vector (single input feature) or a
                 ``(N, n_input_feat)`` array of per-coefficient frequency
                 tuples (multi-dim input).
         """
@@ -1405,8 +1419,8 @@ class FCC:
             return axes[0]
         # Multi-dim: per-axis vectors -> flat grid of frequency tuples in the
         # same C-order used by `_calculate_mask` and the coefficient reshape.
-        grids = jnp.meshgrid(*axes, indexing="ij")
-        return jnp.stack(grids, axis=-1).reshape(-1, len(axes))
+        grids = np.meshgrid(*axes, indexing="ij")
+        return np.stack(grids, axis=-1).reshape(-1, len(axes))
 
     @classmethod
     def _calculate_coefficients(
@@ -1434,11 +1448,10 @@ class FCC:
         Returns:
             Tuple[jnp.ndarray, jnp.ndarray]: Parameters and Coefficients of size NxK
         """
+        previous_params = model.params
         if n_samples > 0:
             if scale:
-                total_samples = int(
-                    jnp.power(2, model.n_qubits) * n_samples * model.n_input_feat
-                )
+                total_samples = 2**model.n_qubits * n_samples * model.n_input_feat
                 log.info(f"Using {total_samples} samples.")
             else:
                 total_samples = n_samples
@@ -1450,7 +1463,28 @@ class FCC:
             model, shift=True, trim=True, **kwargs
         )
 
-        return model.params, coeffs, freqs
+        params = model.params
+        if isinstance(params, Tracer):
+            # Do not leave a tracer on the model once jax.jit returns
+            model.params = previous_params
+
+        # Prune frequencies whose coefficients are capped to zero in every
+        # sample, so they do not enter the correlation. A single frequency
+        # axis drops them. A grid of several input features cannot drop
+        # single points, and under jax.jit the shape must stay fixed, so they
+        # are set to NaN instead, which the correlation treats as missing;
+        # `_drop_pruned` removes them where the output allows.
+        if kwargs.get("numerical_cap", -1) > 0:
+            sample_axes = tuple(range(model.n_input_feat, coeffs.ndim))
+            surviving = jnp.any(coeffs != 0, axis=sample_axes)
+            if model.n_input_feat == 1 and not isinstance(coeffs, Tracer):
+                surviving = np.asarray(surviving)
+                coeffs, freqs = coeffs[surviving], freqs[surviving]
+            else:
+                surviving = jnp.expand_dims(surviving, sample_axes)
+                coeffs = jnp.where(surviving, coeffs, jnp.nan)
+
+        return params, coeffs, freqs
 
     @classmethod
     def _correlate(cls, mat: jnp.ndarray, method: str = "pearson") -> jnp.ndarray:
@@ -1683,14 +1717,10 @@ class FCC:
         # mask of finite entries
         mask = jnp.isfinite(mat)  # shape (N, K), dtype=bool
 
-        # precompute ranks column-wise ignoring NaNs
-        ranks = np.full((N, K), np.nan)
-        for j in range(K):
-            valid = mask[:, j]
-            if valid.any():
-                ranks[valid, j] = rankdata(mat[valid, j], method="average")
-
-        ranks = jnp.asarray(ranks)
+        # rank column-wise ignoring NaNs: invalid entries are ranked last as
+        # +inf, which leaves the ranks of the valid entries unchanged
+        ranks = rankdata(jnp.where(mask, mat, jnp.inf), method="average", axis=0)
+        ranks = jnp.where(mask, ranks, jnp.nan)
 
         # Vectorised Pearson on the ranks
         # Replace NaN ranks with 0; use mask to track validity.
@@ -1895,7 +1925,7 @@ class Datasets:
         return jnp.stack(
             jnp.meshgrid(
                 *[
-                    jnp.arange(0, 2 * mts * jnp.pi, 2 * jnp.pi / (mfs * d))
+                    jnp.arange(mts * mfs * d) * (2 * jnp.pi / (mfs * d))
                     for d in model.degree
                 ],
                 indexing="ij",
