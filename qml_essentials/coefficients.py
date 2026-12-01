@@ -149,8 +149,8 @@ class Coefficients:
             )
 
         # Create a frequency vector with as many frequencies as model degrees,
-        # oversampled by mfs
-        n_freqs: jnp.ndarray = jnp.array(
+        # oversampled by mfs. NumPy keeps the grid size static under jax.jit.
+        n_freqs: np.ndarray = np.array(
             [mfs_axis[i] * model.degree[i] for i in range(model.n_input_feat)]
         )
 
@@ -185,7 +185,7 @@ class Coefficients:
         coeffs = jnp.fft.fftn(outputs, axes=list(range(model.n_input_feat)))
 
         freqs = [
-            jnp.fft.fftfreq(int(mts * n_freqs[i]), 1 / n_freqs[i])
+            np.fft.fftfreq(int(mts * n_freqs[i]), 1 / n_freqs[i])
             for i in range(model.n_input_feat)
         ]
 
@@ -1308,10 +1308,10 @@ class FCC:
     @staticmethod
     def _per_axis_frequencies(
         freqs: Union[jnp.ndarray, List[jnp.ndarray]],
-    ) -> List[jnp.ndarray]:
+    ) -> List[np.ndarray]:
         """
         Normalize a frequency container into a list of per-axis frequency
-        vectors.
+        vectors. NumPy keeps these static labels static under jax.jit.
 
         Accepts a ragged list/tuple of per-axis vectors (the generic
         multi-feature case, where axis lengths differ), a 1-D vector
@@ -1323,14 +1323,14 @@ class FCC:
                 container as described above.
 
         Returns:
-            List[jnp.ndarray]: One frequency vector per input feature.
+            List[np.ndarray]: One frequency vector per input feature.
         """
         if isinstance(freqs, (list, tuple)) and np.ndim(freqs[0]) > 0:
-            # Ragged per-axis frequency vectors: a global jnp.asarray fails
+            # Ragged per-axis frequency vectors: a global np.asarray fails
             # on unequal axis lengths, so consume the per-axis list directly.
             # A plain list of scalars is a single axis and falls through.
-            return [jnp.asarray(f) for f in freqs]
-        fa = jnp.asarray(freqs)
+            return [np.asarray(f) for f in freqs]
+        fa = np.asarray(freqs)
         if fa.ndim == 1:
             return [fa]
         return [fa[i] for i in range(fa.shape[0])]
@@ -1338,7 +1338,7 @@ class FCC:
     @classmethod
     def _calculate_mask(
         cls, freqs: Union[jnp.ndarray, List[jnp.ndarray]]
-    ) -> jnp.ndarray:
+    ) -> np.ndarray:
         """
         Determine the flat indices of the Fourier correlation matrix
         that lie on a non-negative-frequency row/column. Together with
@@ -1362,7 +1362,7 @@ class FCC:
                 the per-axis frequency vectors (multi-dim input).
 
         Returns:
-            jnp.ndarray: 1-D int array of flat indices selecting the
+            np.ndarray: 1-D int array of flat indices selecting the
                 non-negative-frequency rows/cols of the fingerprint.
         """
         axes = cls._per_axis_frequencies(freqs)
@@ -1374,16 +1374,16 @@ class FCC:
             # combine them via meshgrid (no float `jnp.outer`!), then
             # flatten row-major to match the C-order flattening used by
             # the coefficient/correlation pipeline.
-            grids = jnp.meshgrid(*[axis >= 0 for axis in axes], indexing="ij")
-            nd_pos = reduce(jnp.logical_and, grids)
+            grids = np.meshgrid(*[axis >= 0 for axis in axes], indexing="ij")
+            nd_pos = reduce(np.logical_and, grids)
             pos_flat = nd_pos.flatten()
 
-        return jnp.where(pos_flat)[0]
+        return np.where(pos_flat)[0]
 
     @classmethod
     def _flat_frequencies(
         cls, freqs: Union[jnp.ndarray, List[jnp.ndarray]]
-    ) -> jnp.ndarray:
+    ) -> np.ndarray:
         """
         Build the per-coefficient flat frequency labels in the same
         C-order used to flatten the coefficient/correlation pipeline, so
@@ -1396,7 +1396,7 @@ class FCC:
                 (multi-dim input).
 
         Returns:
-            jnp.ndarray: 1-D frequency vector (single input feature) or a
+            np.ndarray: 1-D frequency vector (single input feature) or a
                 ``(N, n_input_feat)`` array of per-coefficient frequency
                 tuples (multi-dim input).
         """
@@ -1405,8 +1405,8 @@ class FCC:
             return axes[0]
         # Multi-dim: per-axis vectors -> flat grid of frequency tuples in the
         # same C-order used by `_calculate_mask` and the coefficient reshape.
-        grids = jnp.meshgrid(*axes, indexing="ij")
-        return jnp.stack(grids, axis=-1).reshape(-1, len(axes))
+        grids = np.meshgrid(*axes, indexing="ij")
+        return np.stack(grids, axis=-1).reshape(-1, len(axes))
 
     @classmethod
     def _calculate_coefficients(
@@ -1436,9 +1436,7 @@ class FCC:
         """
         if n_samples > 0:
             if scale:
-                total_samples = int(
-                    jnp.power(2, model.n_qubits) * n_samples * model.n_input_feat
-                )
+                total_samples = 2**model.n_qubits * n_samples * model.n_input_feat
                 log.info(f"Using {total_samples} samples.")
             else:
                 total_samples = n_samples
