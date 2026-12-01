@@ -8,6 +8,7 @@ import math
 import numpy as np
 import jax.numpy as jnp
 import jax
+from jax.core import Tracer
 import logging
 import pytest
 from scipy.stats import pearsonr, spearmanr
@@ -485,6 +486,56 @@ class TestCoefficients:
         )
 
     @pytest.mark.unittest
+    @pytest.mark.parametrize(
+        "encoding, mfs", [(["RX"], [2]), (["RX", "RY"], [2, 1])], ids=["1d", "2d"]
+    )
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{}, {"shift": True}, {"trim": True}, {"numerical_cap": 1e-3}],
+        ids=["plain", "shift", "trim", "numerical_cap"],
+    )
+    def test_spectrum_jit(self, encoding, mfs, kwargs) -> None:
+        """The spectrum must trace under jax.jit and match the eager result."""
+        model = Model(
+            n_qubits=2,
+            n_layers=1,
+            circuit_type="Circuit_19",
+            encoding=encoding,
+        )
+        params = jnp.asarray(model.params)
+
+        # jit first, so tracing does not rely on an eager warm-up
+        coeffs_jit, freqs_jit = jax.jit(
+            lambda p: Coefficients.get_spectrum(model, mfs=mfs, params=p, **kwargs)
+        )(params)
+        coeffs, freqs = Coefficients.get_spectrum(
+            model, mfs=mfs, params=params, **kwargs
+        )
+
+        assert jnp.allclose(coeffs, coeffs_jit, atol=1e-10)
+        for f, f_jit in zip(jax.tree.leaves(freqs), jax.tree.leaves(freqs_jit)):
+            assert np.array_equal(f, f_jit)
+
+    @pytest.mark.unittest
+    def test_sample_count(self) -> None:
+        """The grid must hold exactly mfs * degree samples per axis. A
+        float-step arange yields one extra sample, e.g. at degree 61."""
+
+        class Model_Fct:
+            # f(x) = 1 + 2 cos(x)
+            def __init__(self):
+                self.degree = (61,)
+                self.n_input_feat = 1
+
+            def __call__(self, inputs, **kwargs):
+                return 1 + 2 * jnp.cos(jnp.asarray(inputs)[..., 0])
+
+        coeffs, freqs = Coefficients.get_spectrum(Model_Fct())
+
+        assert coeffs.shape == freqs.shape == (61,)
+        assert jnp.allclose(coeffs[jnp.array([0, 1, -1])], 1.0)
+
+    @pytest.mark.unittest
     def test_trim(self) -> None:
         model = Model(
             n_qubits=3,
@@ -565,11 +616,11 @@ class TestCoefficients:
         _ = Coefficients.get_psd(coeffs)
 
     @pytest.mark.unittest
-    def test_numerical_cap_trims_spectrum(self) -> None:
+    def test_numerical_cap(self) -> None:
         """
-        With `numerical_cap > 0`, frequencies whose coefficients vanish
-        entirely after capping must be removed from both `coeffs` and
-        `freqs`, so the returned spectrum stays self-consistent.
+        With `numerical_cap > 0`, coefficients below the cap are zeroed while
+        the frequency grid stays intact, so the output shape does not depend
+        on the values (required under jax.jit).
         """
         model = Model(
             n_qubits=3,
@@ -584,8 +635,8 @@ class TestCoefficients:
             model, shift=True, trim=True, numerical_cap=-1
         )
 
-        # per-frequency maximum magnitude over the sample axis; a frequency
-        # is dropped iff this maximum is below the cap
+        # per-frequency maximum magnitude over the sample axis; capping at its
+        # median zeroes some frequencies entirely
         sample_axes = tuple(range(1, coeffs_full.ndim))
         per_freq_max = jnp.max(jnp.abs(coeffs_full), axis=sample_axes)
         cap = float(jnp.median(per_freq_max))
@@ -594,26 +645,15 @@ class TestCoefficients:
             model, shift=True, trim=True, numerical_cap=cap
         )
 
-        # coeffs and freqs stay consistent
-        assert coeffs_cap.shape[0] == freqs_cap.shape[0], (
-            "Capped coeffs and freqs must have matching length."
+        assert coeffs_cap.shape == coeffs_full.shape, "Cap must not change shape."
+        assert np.array_equal(freqs_cap, freqs_full), "Cap must not drop freqs."
+        below = jnp.abs(coeffs_full) < cap
+        assert jnp.all(coeffs_cap[below] == 0), "Coeffs below cap must be zero."
+        assert jnp.array_equal(coeffs_cap[~below], coeffs_full[~below]), (
+            "Coeffs above cap must stay unchanged."
         )
-        # strictly fewer frequencies survive
-        assert freqs_cap.shape[0] < freqs_full.shape[0], (
-            "Cap must remove at least one frequency."
-        )
-        # surviving frequencies are exactly those above the cap
-        expected = freqs_full[per_freq_max >= cap]
-        assert jnp.array_equal(jnp.sort(freqs_cap), jnp.sort(expected)), (
-            "Surviving frequencies must match the above-cap selection."
-        )
-        # no surviving coefficient vector is all-zero
-        assert jnp.all(
-            jnp.any(coeffs_cap != 0, axis=tuple(range(1, coeffs_cap.ndim)))
-        ), "Surviving coefficients must contain a non-zero entry."
-        # the spectrum stays symmetric around zero
-        assert jnp.array_equal(jnp.sort(freqs_cap), jnp.sort(-freqs_cap)), (
-            "Surviving frequencies must remain symmetric around zero."
+        assert jnp.any(jnp.all(coeffs_cap == 0, axis=sample_axes)), (
+            "Fully capped frequencies must remain as zero entries."
         )
 
 
@@ -1136,6 +1176,15 @@ class TestFCC:
                 )
 
     @pytest.mark.unittest
+    def test_spearman_correlation_ties(self) -> None:
+        """Tied values must receive average ranks, as in scipy."""
+        rng = np.random.default_rng(7)
+        coeffs = rng.integers(0, 4, size=(200, 4)).astype(float)
+        spearman = FCC._spearman(jnp.asarray(coeffs))
+
+        assert jnp.allclose(spearman, spearmanr(coeffs).statistic, atol=1.0e-10)
+
+    @pytest.mark.unittest
     def test_pearson_correlation_complex(self) -> None:
         """Pearson on complex input should match scipy on stacked real/imag."""
         N = 1000
@@ -1638,6 +1687,85 @@ class TestFCC:
         assert 0.0 <= float(fcc) <= 1.0, f"FCC out of [0, 1]: {float(fcc)}"
 
     @pytest.mark.unittest
+    @pytest.mark.parametrize("trim_redundant", [True, False])
+    def test_fingerprint_numerical_cap_prunes(self, trim_redundant) -> None:
+        """For a single input feature, frequencies whose coefficients are
+        capped to zero in every sample are dropped before correlating."""
+        model = Model(
+            n_qubits=3,
+            n_layers=3,
+            circuit_type="Strongly_Entangling",
+            encoding=Encoding("hamming", "RZ"),
+            observables=-1,
+        )
+        matrix, freqs, coeffs = FCC.get_fourier_fingerprint(
+            model=model,
+            n_samples=30,
+            random_key=jax.random.key(7),
+            trim_redundant=trim_redundant,
+            nan_to_one=True,
+            numerical_cap=1e-2,
+        )
+
+        for c in jax.tree.leaves(coeffs):
+            assert jnp.all(jnp.any(c != 0, axis=-1)), "Zero frequencies must be pruned."
+        if not trim_redundant:
+            assert matrix.shape[0] == freqs.shape[0] == coeffs.shape[0]
+
+    @pytest.mark.unittest
+    @pytest.mark.parametrize("method", ["pearson", "covariance", "spearman"])
+    @pytest.mark.parametrize("scale", [False, True])
+    def test_fcc_jit(self, method, scale) -> None:
+        """The FCC must trace under jax.jit, match the eager result and leave
+        no tracer on the model."""
+        # the model is built outside the traced function
+        model = Model(
+            n_qubits=2, n_layers=1, circuit_type="Circuit_19", encoding=["RX"]
+        )
+
+        def fcc(key):
+            return FCC.get_fcc(
+                model, n_samples=5, random_key=key, method=method, scale=scale
+            )
+
+        fcc_jit = jax.jit(fcc)(jax.random.key(3))
+
+        assert not isinstance(model.params, Tracer), "Tracer leaked into the model."
+        assert jnp.allclose(fcc(jax.random.key(3)), fcc_jit, atol=1e-10)
+
+    @pytest.mark.unittest
+    @pytest.mark.parametrize("trim_redundant", [True, False])
+    @pytest.mark.parametrize("weight", [False, True])
+    def test_fingerprint_jit_numerical_cap(self, weight, trim_redundant) -> None:
+        """Under jax.jit, frequencies capped to zero cannot be dropped; the
+        NaN-padded fingerprint must still give the eager FCC, also with
+        `nan_to_one`."""
+        model = Model(
+            n_qubits=3,
+            n_layers=3,
+            circuit_type="Strongly_Entangling",
+            encoding=Encoding("hamming", "RZ"),
+            observables=-1,
+        )
+
+        def fcc(key):
+            fingerprint, _, _ = FCC.get_fourier_fingerprint(
+                model,
+                n_samples=30,
+                random_key=key,
+                method="covariance",
+                weight=weight,
+                trim_redundant=trim_redundant,
+                nan_to_one=True,
+                numerical_cap=1e-2,
+            )
+            return FCC.calculate_fcc(fingerprint)
+
+        fcc_jit = jax.jit(fcc)(jax.random.key(7))
+
+        assert jnp.allclose(fcc(jax.random.key(7)), fcc_jit, rtol=1e-10, atol=0.0)
+
+    @pytest.mark.unittest
     def test_mask_and_flat_frequencies_ragged(self) -> None:
         """`_calculate_mask` and `_flat_frequencies` must accept ragged
         per-axis frequency lists (unequal axis lengths) and keep the
@@ -1924,6 +2052,16 @@ class TestDatasets:
         assert jnp.allclose(
             jnp.diff(domain_samples[:, 0]), 2 * jnp.pi / (mfs * model.degree[0])
         )
+
+    @pytest.mark.unittest
+    def test_domain_sample_count(self) -> None:
+        """A float-step arange yields one extra sample at degree 61."""
+        model = Model(n_qubits=1, n_layers=30, encoding="RZ")
+        assert model.degree == (61,)
+
+        domain_samples = Datasets.construct_domain_samples(model)
+
+        assert domain_samples.shape == (61, 1)
 
     @pytest.mark.unittest
     @pytest.mark.parametrize("offgrid_mode", ["index", "generator"])
