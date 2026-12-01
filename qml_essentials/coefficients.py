@@ -1468,7 +1468,10 @@ class FCC:
             model, shift=True, trim=True, **kwargs
         )
 
-        return model.params, coeffs, freqs
+        params = model.params
+        if isinstance(params, Tracer):
+            # Do not leave a tracer on the model once jax.jit returns
+            model.params = previous_params
 
     @classmethod
     def _correlate(cls, mat: jnp.ndarray, method: str = "pearson") -> jnp.ndarray:
