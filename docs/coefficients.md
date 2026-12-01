@@ -375,8 +375,8 @@ This is implicitly done in `FCC.get_fourier_fingerprint` (and controlled using t
 Note that `get_fcc` also (by default) trims down the fingerprint before calculating the actual FCC. 
 
 When `trim_redundant` is enabled, the frequencies returned alongside the fingerprint are a `(row_freqs, col_freqs)` tuple that labels the two (trimmed) matrix axes one-to-one, so they always match the shape of the returned correlation matrix. The coefficients are returned as a matching `(row_coeffs, col_coeffs)` tuple whose rows align with those frequencies.
-The optional `numerical_cap` argument (passed through to `get_spectrum`) prunes negligible Fourier modes: coefficients below the cap are zeroed and, for a single input feature, the corresponding frequencies are dropped before the correlation. 
-Under `jax.jit`, shapes cannot depend on values: these frequencies are kept as `NaN` entries and the fingerprint keeps its all-`NaN` rows and columns, which leaves the FCC unchanged. 
+The optional `numerical_cap` argument (passed through to `get_spectrum`) prunes negligible Fourier modes: coefficients below the cap are zeroed and frequencies whose coefficients vanish in every sample are dropped before the correlation. 
+Where the shape cannot change, i.e. for the untrimmed fingerprint of several input features and under `jax.jit`, they are kept as `NaN` entries instead; under `jax.jit`, the fingerprint also keeps its all-`NaN` rows and columns. Neither changes the FCC. 
 The `get_fourier_fingerprint` method additionally accepts `nan_to_one` (default `False`), which replaces undefined correlation entries (`NaN`s, e.g. arising from constant coefficient vectors with zero variance) with one.
 
 Both `get_fcc` and `get_fourier_fingerprint` support a `weight` parameter, which can be used to weight the correlation matrix, such that high-frequency components receive a lower weight.
