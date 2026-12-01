@@ -1735,29 +1735,72 @@ class TestFCC:
 
     @pytest.mark.unittest
     @pytest.mark.parametrize("trim_redundant", [True, False])
+    def test_fingerprint_numerical_cap_prunes_2d(self, trim_redundant) -> None:
+        """With several input features, grid points capped to zero in every
+        sample are dropped from the trimmed fingerprint. The untrimmed one
+        keeps the rectangular grid and marks them as NaN."""
+        matrix, _, coeffs = FCC.get_fourier_fingerprint(
+            model=ragged_two_feature_model(),
+            n_samples=5,
+            random_key=jax.random.key(1000),
+            trim_redundant=trim_redundant,
+            nan_to_one=True,
+            numerical_cap=1e-3,
+        )
+
+        if trim_redundant:
+            for c in coeffs:
+                assert jnp.all(jnp.isfinite(c)), "Pruned points must be dropped."
+                assert jnp.all(jnp.any(c != 0, axis=-1)), "Zero points must be pruned."
+        else:
+            coeffs_flat = coeffs.reshape(-1, coeffs.shape[-1])
+            pruned = jnp.all(jnp.isnan(coeffs_flat), axis=-1)
+            assert matrix.shape[0] == coeffs_flat.shape[0], "Grid must stay intact."
+            assert jnp.any(pruned), "Zero points must be marked as NaN."
+            assert jnp.all(jnp.any(coeffs_flat[~pruned] != 0, axis=-1))
+            assert jnp.all(jnp.isnan(matrix[pruned]))
+            assert jnp.all(jnp.isnan(matrix[:, pruned]))
+
+    @pytest.mark.unittest
+    @pytest.mark.parametrize("trim_redundant", [True, False])
     @pytest.mark.parametrize("weight", [False, True])
-    def test_fingerprint_jit_numerical_cap(self, weight, trim_redundant) -> None:
+    @pytest.mark.parametrize(
+        "make_model, n_samples, numerical_cap",
+        [
+            (
+                partial(
+                    Model,
+                    n_qubits=3,
+                    n_layers=3,
+                    circuit_type="Strongly_Entangling",
+                    encoding=Encoding("hamming", "RZ"),
+                    observables=-1,
+                ),
+                30,
+                1e-2,
+            ),
+            (ragged_two_feature_model, 5, 1e-3),
+        ],
+        ids=["1d", "2d"],
+    )
+    def test_fingerprint_jit_numerical_cap(
+        self, make_model, n_samples, numerical_cap, weight, trim_redundant
+    ) -> None:
         """Under jax.jit, frequencies capped to zero cannot be dropped; the
         NaN-padded fingerprint must still give the eager FCC, also with
         `nan_to_one`."""
-        model = Model(
-            n_qubits=3,
-            n_layers=3,
-            circuit_type="Strongly_Entangling",
-            encoding=Encoding("hamming", "RZ"),
-            observables=-1,
-        )
+        model = make_model()
 
         def fcc(key):
             fingerprint, _, _ = FCC.get_fourier_fingerprint(
                 model,
-                n_samples=30,
+                n_samples=n_samples,
                 random_key=key,
                 method="covariance",
                 weight=weight,
                 trim_redundant=trim_redundant,
                 nan_to_one=True,
-                numerical_cap=1e-2,
+                numerical_cap=numerical_cap,
             )
             return FCC.calculate_fcc(fingerprint)
 
