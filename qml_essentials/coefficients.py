@@ -80,21 +80,14 @@ class Coefficients:
             slowest). `trim` removes the Nyquist entry of each even-length axis
             at that axis's own position.
 
-            Under `jax.jit`, the check for a real spectrum is skipped.
+            Complex model outputs with a non-zero imaginary part raise a
+            `ValueError`, as their spectrum is not real. Under `jax.jit`, this
+            check is skipped.
         """
         kwargs.setdefault("force_mean", True)
         kwargs.setdefault("execution_type", "expval")
 
         coeffs, freqs = cls._fourier_transform(model, mfs=mfs, mts=mts, **kwargs)
-
-        # The check needs concrete values and is skipped under jax.jit
-        if not isinstance(coeffs, Tracer) and not jnp.isclose(
-            jnp.sum(coeffs).imag, 0.0, atol=1.0e-6
-        ):
-            raise ValueError(
-                f"Spectrum is not real. Imaginary part of coefficients is:\
-                {jnp.sum(coeffs).imag}"
-            )
 
         if trim:
             # Per-axis Nyquist removal: each frequency axis is trimmed at
@@ -172,6 +165,18 @@ class Coefficients:
         )
         if outputs.shape[-1] == 1:
             outputs = outputs.squeeze(axis=-1)
+
+        # Real outputs give a Hermitian spectrum by construction. The check of
+        # complex outputs needs concrete values and is skipped under jax.jit.
+        if (
+            jnp.iscomplexobj(outputs)
+            and not isinstance(outputs, Tracer)
+            and not jnp.allclose(outputs.imag, 0.0, atol=1.0e-6)
+        ):
+            raise ValueError(
+                "Spectrum is not real. Largest imaginary part of the outputs "
+                f"is: {jnp.max(jnp.abs(outputs.imag))}"
+            )
 
         coeffs = jnp.fft.fftn(outputs, axes=list(range(model.n_input_feat)))
 
@@ -1100,7 +1105,7 @@ class FCC:
             weight (Optional[bool], optional): Whether to weight the correlation matrix.
                 Defaults to False.
             trim_redundant (Optional[bool], optional): Whether to remove redundant
-                correlations. Defaults to False.
+                correlations. Defaults to True.
             **kwargs (Any): Additional keyword arguments for the model function.
 
         Returns:

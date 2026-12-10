@@ -517,6 +517,37 @@ class TestCoefficients:
             assert np.array_equal(f, f_jit)
 
     @pytest.mark.unittest
+    def test_real_spectrum_float32(self) -> None:
+        """Real float32 outputs must pass the real-spectrum check, although
+        the FFT rounding accumulates over many samples (#265)."""
+
+        class Model_Fct:
+            # per sample, a sum of cosines up to degree 6 with random phases
+            def __init__(self):
+                self.degree = (6,)
+                self.n_input_feat = 1
+                rng = np.random.default_rng(0)
+                self.phases = rng.uniform(0, 2 * np.pi, (6, 10000))
+
+            def __call__(self, inputs, **kwargs):
+                x = jnp.asarray(inputs)[:, 0, None, None]
+                k = jnp.arange(1, 7)[:, None]
+                outputs = jnp.cos(k * x + self.phases).sum(axis=1)
+                return outputs.astype(jnp.float32)
+
+        Coefficients.get_spectrum(Model_Fct())
+
+    @pytest.mark.unittest
+    def test_complex_spectrum_raises(self) -> None:
+        """Complex model outputs, such as the state vector, must fail the
+        real-spectrum check."""
+        model = Model(
+            n_qubits=2, n_layers=1, circuit_type="Circuit_19", encoding=["RX"]
+        )
+        with pytest.raises(ValueError, match="Spectrum is not real"):
+            Coefficients.get_spectrum(model, execution_type="state")
+
+    @pytest.mark.unittest
     def test_sample_count(self) -> None:
         """The grid must hold exactly mfs * degree samples per axis. A
         float-step arange yields one extra sample, e.g. at degree 61."""
