@@ -1,5 +1,6 @@
 import jax
 from jax import random, grad, numpy as jnp
+from jax.core import Tracer
 from typing import Any, Dict
 import numpy as np
 import pickle
@@ -416,7 +417,7 @@ def test_no_tracer_leak_on_model_state(caplog) -> None:
     cost(params, enc_params)
 
     for name in ("params", "enc_params"):
-        assert not isinstance(getattr(model, name), jax.core.Tracer), (
+        assert not isinstance(getattr(model, name), Tracer), (
             f"`{name}` must not hold a tracer after a traced call"
         )
         assert any(f"`{name}` is a JAX tracer" in r.message for r in caplog.records), (
